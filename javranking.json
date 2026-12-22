@@ -1,12 +1,12 @@
 {
   "name": "JavRanking",
-  "description": "浏览周榜、月榜、历年榜单及作品评论。搜索首页七个分区和 JavDB、JavLibrary Top 250。应用内播放原站预告，正片资源在作品页查看。",
+  "description": "全库搜索番号、标题与演员，浏览榜单和评论。按作品番号从 321AV 匹配正片 HLS，未收录时保留预告及原站入口。",
   "plugins": [
     {
       "id": "javranking.source",
       "name": "JavRanking",
-      "version": "1.0.0",
-      "description": "浏览周榜、月榜、历年榜单及作品评论。搜索首页七个分区和 JavDB、JavLibrary Top 250。应用内播放原站预告，正片资源在作品页查看。",
+      "version": "1.1.0",
+      "description": "全库搜索番号、标题与演员，浏览榜单和评论。按作品番号从 321AV 匹配正片 HLS，未收录时保留预告及原站入口。",
       "url": "plugins/javranking.source.js"
     }
   ]

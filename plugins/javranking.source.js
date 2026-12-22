@@ -1,13 +1,14 @@
 export const meta = {
   id: 'javranking.source',
   name: 'JavRanking',
-  version: '1.0.0',
+  version: '1.1.0',
   protocol: 1,
   kind: 'source',
   mature: true,
+  timeouts: { read: 30, playback: 35 },
   homepage: 'https://javranking.cc/zh-hans/',
   linkDomains: ['javranking.cc'],
-  description: '浏览周榜、月榜、历年榜单及作品评论。搜索首页七个分区和 JavDB、JavLibrary Top 250。应用内播放原站预告，正片资源在作品页查看。',
+  description: '全库搜索番号、标题与演员，浏览榜单和评论。按作品番号从 321AV 匹配正片 HLS，未收录时保留预告及原站入口。',
 };
 
 const sections = {
@@ -15,7 +16,6 @@ const sections = {
   'dmm-monthly': 'DMM 月榜', 'javlibrary-monthly': 'JavLibrary 月榜',
   ltx: 'LTX 专区', western: '欧美专区',
 };
-const top = ['javdb-top250', 'javlibrary-top250'];
 const normalize = text => text.normalize('NFKC').toLowerCase().replace(/[\s._-]+/g, '');
 const names = entries => (Array.isArray(entries) ? entries : []).map(person => person?.name).filter(Boolean);
 
@@ -97,6 +97,118 @@ export default function (hg) {
       ? url : undefined;
   }
 
+  const indexRoot = 'https://raw.githubusercontent.com/nannyu/HGhub-Plugin2/main/catalog/javranking/';
+  const shards = new Map();
+
+  async function fetchIndex(file, ctx) {
+    const res = await hg.http.fetch({
+      url: indexRoot + file, credentials: 'omit', signal: ctx.signal,
+      maxBytes: 3 * 1024 * 1024, timeoutMs: 12000,
+      cache: { ttlSec: file === 'index.json' ? 300 : 86400 },
+    });
+    if (!res.ok) throw new hg.PluginError('UPSTREAM_ERROR', '搜索索引读取失败 HTTP ' + res.status);
+    return res.data;
+  }
+
+  async function searchLibrary({ query, cursor, limit = 24 }, ctx) {
+    const term = normalize(query);
+    if (!term) return { items: [], next: null, total: 0 };
+    const { parts, count } = parse(await fetchIndex('index.json', ctx));
+    if (!Array.isArray(parts) || !parts.length || parts.length > 32 ||
+        !parts.every(p => Array.isArray(p) && /^[a-f0-9]{24}$/.test(p[0]) && Number.isInteger(p[1]) && p[1] > 0) ||
+        parts.reduce((n, p) => n + p[1], 0) !== count) throw changed();
+    for (const key of shards.keys()) if (!parts.some(p => p[0] === key)) shards.delete(key);
+    const hits = [];
+    const initials = [...new Set([term[0], term[0].toUpperCase()])];
+    let exact;
+    // Limit concurrent transfers and retain compact text instead of 76k JS objects.
+    for (let n = 0; n < parts.length; n += 2) {
+      const batch = parts.slice(n, n + 2);
+      const blocks = await Promise.all(batch.map(([key]) => shards.get(key) ?? fetchIndex(key + '.tsv', ctx)));
+      for (const [i, block] of blocks.entries()) {
+        const [key, size] = batch[i];
+        if (!shards.has(key)) {
+          if (!block.endsWith('\n') || block.split('\n').length !== size + 1 ||
+              hg.codec.hexEncode(hg.crypto.digest('sha256', block)).slice(0, 24) !== key) throw changed();
+          shards.set(key, block);
+        }
+        // Skip non-matching lines before splitting fields or normalizing Unicode.
+        let offset = 0;
+        while (offset < block.length) {
+          const end = block.indexOf('\n', offset);
+          const line = block.slice(offset, end);
+          offset = end + 1;
+          if (!line.includes(initials[0]) && (!initials[1] || !line.includes(initials[1]))) continue;
+          const fields = line.split('\t');
+          if (fields.length !== 6) throw changed();
+          const number = normalize(fields[1]);
+          if (number === term && !exact) exact = line;
+          else if (number.includes(term) || normalize(fields[2]).includes(term) || normalize(fields[3]).includes(term)) hits.push(line);
+        }
+        if (n + i + 1 < parts.length) await new Promise(resolve => setTimeout(resolve, 0));
+      }
+    }
+    if (exact) hits.unshift(exact);
+    return page(hits, { cursor, limit }, line => {
+      const [id, code, title, actors, image, year] = line.split('\t');
+      return {
+        id, title: code + ' ' + title, type: 'movie', description: actors, year: Number(year) || undefined,
+        cover: image === '*' ? 'https://static.javranking.cc/video/cover/' + id + '.webp' : image || undefined,
+      };
+    });
+  }
+
+  const canMatch = data => typeof data.alternateName === 'string' && /^[a-z0-9][a-z0-9._-]{1,79}$/i.test(data.alternateName);
+  const referer = { Referer: 'https://321av.art/' };
+
+  async function manifest(url, ctx) {
+    const res = await hg.http.fetch({ url, headers: referer, credentials: 'omit', signal: ctx.signal, timeoutMs: 4000 });
+    return res.ok && res.data.startsWith('#EXTM3U') ? res.data : '';
+  }
+
+  async function feature(data, ctx) {
+    if (!canMatch(data)) throw new hg.PluginError('NOT_FOUND', '作品没有可用番号');
+    const code = data.alternateName.toLowerCase();
+    const res = await hg.http.fetch({
+      url: 'https://321av.art/private-getvideo/' + encodeURIComponent(code),
+      headers: referer, credentials: 'omit', signal: ctx.signal, timeoutMs: 8000,
+    });
+    const locked = () => new hg.PluginError('CONTENT_LOCKED', '未找到匹配的正片，可选择预告或原站');
+    if ([403, 404].includes(res.status)) throw locked();
+    if (!res.ok) throw new hg.PluginError('UPSTREAM_ERROR', '正片来源 HTTP ' + res.status);
+    const { playlist } = parse(res.data);
+    if (!Array.isArray(playlist)) throw changed();
+    const urls = [...new Set(playlist.map(p => p?.url).filter(url =>
+      typeof url === 'string' && /^https:\/\/[^?#]+\.m3u8(?:\?.*)?$/i.test(url)))];
+    const score = url => url.includes('/missav-' + code + '/') ? 2 : url.includes('/' + code + '/') ? 1 : 0;
+    urls.sort((a, b) => score(b) - score(a));
+    const minutes = /^PT(\d+)M$/.exec(data.duration)?.[1];
+    let failure;
+    for (const url of urls.slice(0, 4)) {
+      try {
+        let body = await manifest(url, ctx);
+        let mediaUrl = url;
+        if (body.includes('#EXT-X-STREAM-INF:')) {
+          const variant = body.split(/\r?\n/).find(line => line && !line.startsWith('#'));
+          if (!variant) continue;
+          mediaUrl = new URL(variant, url).href;
+          if (!mediaUrl.startsWith('https://')) continue;
+          body = await manifest(mediaUrl, ctx);
+        }
+        if (!body.includes('#EXT-X-ENDLIST')) continue;
+        let seconds = 0;
+        for (const match of body.matchAll(/^#EXTINF:([\d.]+)/gm)) seconds += Number(match[1]);
+        if (!Number.isFinite(seconds) || seconds < 300 || (minutes && Math.abs(seconds - minutes * 60) > minutes * 12)) continue;
+        return { streams: [{ kind: 'media', format: 'hls', url: mediaUrl, headers: referer, label: '正片 · 321AV' }],
+          durationSec: seconds };
+      } catch (error) {
+        if (!['NETWORK', 'TIMEOUT', 'UPSTREAM_ERROR'].includes(error.code)) throw error;
+        failure = error;
+      }
+    }
+    throw failure || locked();
+  }
+
   return {
     catalog: {
       getCategories() {
@@ -115,26 +227,12 @@ export default function (hg) {
       },
       async list(params, ctx) {
         const key = params.categoryId;
-        if (key === 'rankings') return page(await ranking(params.filters?.board?.[0] || top[0], ctx), params, card);
+        if (key === 'rankings') return page(await ranking(params.filters?.board?.[0] || 'javdb-top250', ctx), params, card);
         if (!Object.hasOwn(sections, key)) throw new hg.PluginError('INVALID_ARGUMENT', '未知分类');
         return page(pool(await read('', ctx), key), params, card);
       },
     },
-    search: {
-      async search(params, ctx) {
-        const query = normalize(params.query);
-        const [html, ...boards] = await Promise.all([read('', ctx), ...top.map(slug => ranking(slug, ctx))]);
-        const result = new Map();
-        for (const group of [...Object.keys(sections).map(key => pool(html, key)), ...boards]) {
-          for (const row of group) {
-            if (normalize([row.code, row.title, ...names(row.actorLinks)].join(' ')).includes(query)) {
-              result.set(row.videoId, row);
-            }
-          }
-        }
-        return page([...result.values()], params, card);
-      },
-    },
+    search: { search: searchLibrary },
     media: {
       matchUrl({ url }) {
         const match = /^https:\/\/javranking\.cc\/(?:zh-hans|en)\/videos\/([1-9]\d{0,14})\/?(?:[?#].*)?$/.exec(url);
@@ -150,13 +248,16 @@ export default function (hg) {
           episodes: [{ id: 'page', index: 1, label: '打开作品页' }] }];
         if (hasPreview) playlists.unshift({ id: 'preview', label: '预告片', kind: 'extra',
           episodes: [{ id: 'trailer', index: 1, label: '播放预告' }] });
+        const matched = canMatch(data);
+        if (matched) playlists.unshift({ id: 'main', label: '正片 · 321AV', kind: 'main',
+          episodes: [{ id: 'feature', index: 1, label: '匹配正片' }] });
         return {
           id, type: 'movie', title: [data.alternateName, data.name].filter(Boolean).join(' '),
           cover: data.image || undefined, year: Number(data.datePublished?.slice(0, 4)) || undefined,
           score: rating?.bestRating > 0 && Number.isFinite(rating.ratingValue)
             ? Math.round(100 * rating.ratingValue / rating.bestRating) / 10 : undefined,
           description: [data.datePublished, data.productionCompany?.name, actors.join('、'),
-            hasPreview ? '站内播放预告，完整资源请查看原站。' : '此作品没有预告，请查看原站。'].filter(Boolean).join('\n'),
+            matched ? '正片按番号在 321AV 匹配，收录情况以实际取流为准。' : '暂无可匹配的番号。'].filter(Boolean).join('\n'),
           people: [...actors.map(name => ({ name, role: '演员' })), ...directors.map(name => ({ name, role: '导演' }))],
           playlists,
         };
@@ -164,6 +265,7 @@ export default function (hg) {
       async resolvePlayback({ mediaId, episodeId, reason }, ctx) {
         if (episodeId === 'page') return { streams: [{ kind: 'external', url: meta.homepage + videoPath(mediaId),
           label: 'JavRanking 作品页', external: { app: '浏览器' } }] };
+        if (episodeId === 'feature') return feature(await movie(mediaId, ctx, reason === 'refresh'), ctx);
         if (episodeId !== 'trailer') throw new hg.PluginError('NOT_FOUND', '未知播放入口');
         const url = preview(await movie(mediaId, ctx, reason === 'refresh'));
         if (!url) throw new hg.PluginError('CONTENT_LOCKED', '当前作品未提供预告');
