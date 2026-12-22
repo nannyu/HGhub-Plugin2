@@ -5,10 +5,8 @@ from pathlib import Path
 import re
 import sys
 import unicodedata
-import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1] / 'catalog' / 'javranking'
-SOURCE = 'https://javranking.cc/zh-hans/search-index.json'
 MAX = 64 * 1024 * 1024
 SHARD_SIZE = 10000
 
@@ -69,11 +67,7 @@ def build(source):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 2:
-        raw = Path(sys.argv[1]).read_bytes()
-    else:
-        with urllib.request.urlopen(SOURCE, timeout=45) as response:
-            raw = response.read(MAX + 1)
+    raw = Path(sys.argv[1]).read_bytes()
     if len(raw) > MAX:
         raise ValueError('Search index too large')
     build(json.loads(raw))
