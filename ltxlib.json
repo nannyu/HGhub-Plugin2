@@ -1,0 +1,13 @@
+{
+  "name": "Jasna-LTX 资源库",
+  "description": "浏览、搜索公开首页作品，图文页可查看截图。完整检索和资源链接请在浏览器打开原站，不提供站内播放。",
+  "plugins": [
+    {
+      "id": "ltxlib.source",
+      "name": "Jasna-LTX 资源库",
+      "version": "1.0.0",
+      "description": "浏览、搜索公开首页作品，图文页可查看截图。完整检索和资源链接请在浏览器打开原站，不提供站内播放。",
+      "url": "plugins/ltxlib.source.js"
+    }
+  ]
+}
